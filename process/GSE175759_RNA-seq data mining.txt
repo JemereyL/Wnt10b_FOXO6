@@ -1,0 +1,324 @@
+title:GSE175759 RNA-seq data mining 
+author: Jeme L
+
+##data mining of RNA-seq profiling of tubulointerstitial tissue from CKD patients
+# 
+
+if (!require("BiocManager", quietly = TRUE))
+    install.packages("BiocManager")
+BiocManager::install(c("GEOquery", "tidyverse", "data.table"))
+
+# 
+library(GEOquery)
+library(tidyverse)
+library(data.table)
+library(R.utils)
+
+# 
+setwd("/CKD_RNAseq")
+
+# 
+gse_id <- "GSE175759"
+
+# 
+download.file(
+  "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE175nnn/GSE175759/suppl/GSE175759_RAW.tar",
+  destfile = "GSE175759_RAW.tar"
+)
+
+# 
+untar("GSE175759_RAW.tar", exdir = "raw_data")
+
+# 
+raw_files <- list.files("raw_data", pattern = "\\.txt\\.gz$|\\.txt$", full.names = TRUE)
+
+# read_sample_file <- function(file_path) {
+  # 
+  sample_name <- gsub("\\..*$", "", basename(file_path))
+  sample_name <- gsub("_RAW|_counts|_gene_counts", "", sample_name)
+  
+  #
+  if (grepl("\\.gz$", file_path)) {
+    data <- read.table(gzfile(file_path), header = TRUE, sep = "\t", 
+                       stringsAsFactors = FALSE)
+  } else {
+    data <- read.table(file_path, header = TRUE, sep = "\t", 
+                       stringsAsFactors = FALSE)
+  }
+  
+  #   
+  if (ncol(data) >= 2) {
+    gene_col <- colnames(data)[1]
+    count_col <- tail(colnames(data), 1)
+    
+    df <- data.frame(
+      gene_id = data[[gene_col]],
+      counts = as.numeric(data[[count_col]])
+    )
+    colnames(df)[2] <- sample_name
+  }
+  
+  return(df)
+}
+
+
+# 
+count_data <- NULL
+
+# 
+for (i in seq_along(raw_files)) {
+  file_path <- raw_files[i]
+  cat("Processing:", basename(file_path), "...\n")
+  
+  sample_data <- read_sample_file(file_path)
+  
+  if (is.null(count_data)) {
+    count_data <- sample_data
+  } else {
+    count_data <- full_join(count_data, sample_data, by = "gene_id")
+  }
+}
+
+# 
+count_data[is.na(count_data)] <- 0
+
+# 
+rownames(count_data) <- count_data$gene_id
+count_data$gene_id <- NULL
+
+# 
+dim(count_data)
+head(count_data[, 1:5])
+
+
+# 
+gse <- getGEO(gse_id, GSEMatrix = TRUE, destdir = ".")
+
+# 
+if (length(gse) > 1) {
+  gse_data <- gse[[1]]
+} else {
+  gse_data <- gse
+}
+
+# 
+pdata <- pData(gse_data)
+
+# 
+colnames(pdata)
+
+# 
+write.csv(pdata, file = paste0(gse_id, "_metadata.csv"), row.names = FALSE)
+
+# 
+write.csv(count_data, file = paste0(gse_id, "_raw_counts.csv"))
+
+# 
+library(tidyverse)
+library(stringr)
+
+print(colnames(pdata)[1:10])
+
+# 
+head(pdata$title)
+
+
+# 
+sample_mapping$group <- ifelse(
+  grepl("^Control", sample_mapping$sample_name), 
+  "ctl", 
+  "CKD"
+)
+
+# 
+table(sample_mapping$group)
+print(sample_mapping %>% head(10))
+print(sample_mapping %>% tail(10))
+
+#
+group_list <- sample_mapping$group
+
+
+#
+library(DESeq2)
+library(FactoMineR)
+library(factoextra)
+library(org.Hs.eg.db)
+library(stringr)
+library(stringi)
+
+exp <- read.csv("GSE175759_raw_counts",header = TRUE,row.names = 1)
+rawcount <- drop_na(exp)
+keep <- rowSums(rawcount>0) >= floor(0.5*ncol(rawcount))
+filter_count <- rawcount[keep,] 
+filter_count <- filter_count[,!colnames(filter_count)%in%"SYMBOL"]
+express_cpm <- log2(cpm(filter_count)+ 1)
+express_cpm[1:4,1:4] 
+
+colnames(filter_count) <- sample_mapping$group
+
+ctrl <- colnames(express_cpm)[grep("^ctl",colnames(express_cpm))]
+CKD <- colnames(express_cpm)[grep("^CKD",colnames(express_cpm))]
+ctl_sample <- filter_count[,ctrl]
+CKD_sample <- filter_count[,CKD]
+expr_count <-cbind(CKD_sample,ctl_sample)
+ctl_sample <- express_cpm[,ctrl]
+CKD_sample <- express_cpm[,CKD]
+expr_cpm <- cbind(CKD_sample,ctl_sample)
+
+save(expr_cpm,expr_count, group_list, file = 'ctrl_CKD.Rdata')
+
+
+
+####
+rm(list = ls())
+options(stringsAsFactors = F)
+
+load(file = 'ctrl_CKD.Rdata')
+data = expr_count
+
+condition = factor(group_list)
+coldata <- data.frame(row.names = colnames(data), condition)
+dds <- DESeqDataSetFromMatrix(countData = data,
+                              colData = coldata,
+                              design = ~condition)
+dds$condition<- relevel(dds$condition, ref = "ctl") 
+dds <- DESeq(dds)  
+DEG <- as.data.frame(results(dds))
+write.csv(DEG,"CKD_deseq2.csv")
+
+
+
+####Venn
+
+Data= express_cpm
+
+p_load(future.apply,org.Hs.eg.db)
+batch_cor <- function(gene){
+  y <- as.numeric(DEG[gene,])      
+  rownames <- rownames(DEG)
+  do.call(rbind,future_lapply(rownames, function(x){
+    dd  <- cor.test(as.numeric(DEG[x,]),y,type="spearman")
+    data.frame(gene=gene,mRNAs=x,cor=dd$estimate,p.value=dd$p.value )
+  }))
+}                        
+plan(multisession)   
+
+nbrOfWorkers()
+system.time(dd <- batch_cor("CDKN1A"))  
+             gene = bitr(dd$mRNAs, fromType="SYMBOL", toType="ENTREZID", OrgDb="org.Hs.eg.db")
+
+CDKN1A <- dd
+system.time(dd <- batch_cor("CDKN2A"))  
+             gene = bitr(dd$mRNAs, fromType="SYMBOL", toType="ENTREZID", OrgDb="org.Hs.eg.db")
+
+CDKN2A <- dd
+
+system.time(dd <- batch_cor("FN1"))  
+             gene = bitr(dd$mRNAs, fromType="SYMBOL", toType="ENTREZID", OrgDb="org.Hs.eg.db")
+
+FN1 <- dd
+
+system.time(dd <- batch_cor("ACTA2"))  
+             gene = bitr(dd$mRNAs, fromType="SYMBOL", toType="ENTREZID", OrgDb="org.Hs.eg.db")
+
+ACTA2<- dd
+save(CDKN1A,CDKN2A,FN1,ACTA2,file = "GSE175759relative.Rdata")
+
+
+#####
+load(file="GSE175759relative.Rdata")
+DEG <- read.csv("CKD_deseq2.csv")
+WNT_geneset <- read.csv("WNT_geneset_GO_KEGG.csv")
+
+P=0.05
+Fc=log2(1.5)
+cor=0.25
+
+CKD <- DEG[DEG$log2FoldChange>Fc & DEG$pvalue <  P,]
+CDKN2A <- CDKN2A[CDKN2A$cor> cor & CDKN2A$p.value <  P,]
+CDKN1A <- CDKN1A[CDKN1A$cor> cor & CDKN1A$p.value < P,]
+ACTA2 <- ACTA2[ACTA2$cor> cor & ACTA2$p.value <  P,]
+FN1 <- FN1[FN1$cor> cor & FN1$p.value < P,]
+GOBP <- WNT$GOBP
+KEGG <- WNT$KEGG_WNT_SIGNALING_PATHWAY %>% na.omit()
+LS <- list(CKD_DEG=CKD$X,
+           CDKN1A=CDKN1A$mRNAs,
+           CDKN2A=CDKN2A$mRNAs,
+           ACTA2=ACTA2$mRNAs,
+           FN1=FN1$mRNAs,
+           GOBP=GOBP,
+           KEGG=KEGG)
+
+library(ggplot2)
+library(ggsci)
+library(ggVennDiagram)
+
+ggVennDiagram(LS, label_alpha=0,label = "none",
+              edge_size = 0.5) +
+  scale_color_npg()+
+  scale_fill_gradient(low="gray100",high = "gray95",guide="none")
+ggVennDiagram(LS, label_alpha=0,label = "none",
+              edge_size = 0.5) +
+  scale_color_npg()+scale_fill_npg()
+
+intersect_result <- intersect(intersect(intersect(intersect(intersect(intersect(LS$CDKN1A,LS$CDKN2A),LS$ACTA2),LS$FN1),LS$GOBP),LS$KEGG),LS$CKD_DEG)
+
+
+#####WNT10B_correlated pathways GEEA analysis####
+library(limma)
+library(pheatmap)
+library(ggsci)
+lapply(c('clusterProfiler','enrichplot','patchwork'), function(x) {library(x, character.only = T)})
+library(org.Hs.eg.db)
+load(file = "ctrl_CKD.Rdata")
+sgene="WNT10B"
+exp=expr_cpm
+dimnames=list(rownames(exp),colnames(exp))
+data=matrix(as.numeric(as.matrix(exp)),nrow=nrow(exp),dimnames=dimnames)
+data=avereps(data)
+
+#
+group <- ifelse(data[c(sgene),]>median(data[c(sgene),]), "High", "Low")   
+group <- factor(group,levels = c("High","Low"))
+
+#
+design <- model.matrix(~0+group)
+colnames(design) <- levels(group)
+fit <- lmFit(data,design)
+cont.matrix<-makeContrasts(High-Low,levels=design)
+fit2 <- contrasts.fit(fit, cont.matrix)
+fit2 <- eBayes(fit2)
+deg=topTable(fit2,adjust='fdr',number=nrow(data))
+
+
+
+table(deg$g)
+deg$symbol=rownames(deg)
+df <- bitr(unique(deg$symbol), fromType = "SYMBOL",
+                              toType = c( "ENTREZID"),
+                              OrgDb = org.Hs.eg.db)
+
+DEG=merge(deg,df,by.y='SYMBOL',by.x='symbol')
+data_all_sort <- DEG %>% arrange(desc(logFC))
+
+geneList = data_all_sort$logFC 
+names(geneList) <- data_all_sort$ENTREZID 
+head(geneList)
+ #GOBP_GSEA
+GO <- gseGO(geneList= geneList,ont = "BP",
+             OrgDb = org.Hs.eg.db,
+             keyType = "ENTREZID",
+             exponent = 1,
+             minGSSize = 10,
+             maxGSSize = 200,
+             pvalueCutoff = 0.05,
+             pAdjustMethod = "none")                
+             
+class(kk1)
+colnames(kk1@result)
+kegg_result <- as.data.frame(kk1)
+rownames(kk1@result)[head(order(kk1@result$enrichmentScore))]
+af=as.data.frame(kk1@result)
+write.table(af,file="WNT10_relativego.xls",sep="\t",quote=F,col.names=T)
+

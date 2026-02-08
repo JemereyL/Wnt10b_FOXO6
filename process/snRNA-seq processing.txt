@@ -1,0 +1,898 @@
+==================================
+titel: snRNA_seq processing
+author: Jeme_L
+==================================
+(`R`)
+
+# ====================================================
+# snRNA-seq processing
+# WT = Foxo6+/+/UIRI model, FOXO6_KO= Foxo6-/-/UIRI model
+# ====================================================
+
+# 
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+library(DoubletFinder)
+library(scales)
+library(RColorBrewer)
+library(cluster)
+library(cowplot)
+library(reshape2)
+
+
+# 
+project_dir <- getwd()
+data_dir <- file.path(project_dir, "data")
+results_dir <- file.path(project_dir, "results")
+figures_dir <- file.path(project_dir, "figures")
+
+# 
+dir.create(results_dir, showWarnings = FALSE, recursive = TRUE)
+
+#
+samples <- c("FOXO6_KO", "WT")
+sample_names <- c("FOXO6_KO" = "FOXO6_KO", "WT" = "WT")
+
+
+
+# 
+for (sample in samples) {
+  check_files_exist(sample)
+}
+
+# 
+read_sample_data <- function(sample_name) {
+  sample_path <- file.path(data_dir, sample_name)
+  cat("reading:", sample_name, "\n")
+  
+  # 
+  data <- Read10X(data.dir = sample_path)
+  
+  # 
+  seurat_obj <- CreateSeuratObject(
+    counts = data,
+    project = sample_name,
+    min.cells = 3,      
+    min.features = 200  
+  )
+  
+  # 
+  seurat_obj$orig.ident <- sample_name  
+  return(seurat_obj)
+}
+
+# 
+seurat_list <- list()
+for (sample in samples) {
+  seurat_list[[sample]] <- read_sample_data(sample)
+}
+
+# ====================================================
+# QC and filter
+# ====================================================
+
+#
+calculate_qc_metrics <- function(seurat_obj) {
+  seurat_obj[["percent.mt"]] <- PercentageFeatureSet(seurat_obj, pattern = "^mt-")
+   return(seurat_obj)
+}
+
+
+
+filtered_data <- subset(seurat_obj,
+                        subset = nFeature_RNA > 200 & 
+                        nFeature_RNA < 6000 & 
+                        nCount_RNA > 500 & 
+                        nCount_RNA < 30000 & 
+                        percent.mt < 20)
+
+# ====================================================
+# integration
+# ====================================================
+
+
+
+data_list <- SplitObject(filtered_data, split.by = "stim")
+for (i in 1:length(data_list)) {
+   data_list[[i]] <- NormalizeData(data_list[[i]])
+   data_list[[i]] <- FindVariableFeatures(data_list[[i]], 
+                                          selection.method = "vst", 
+                                          nfeatures = 2000)
+ }
+
+anchors <- FindIntegrationAnchors(object.list = data_list, 
+                                   dims = 1:30)
+ integrated_data <- IntegrateData(anchorset = anchors, 
+                                dims = 1:30)
+
+DefaultAssay(integrated_data) <- "integrated"
+
+data_split <- SplitObject(filtered_data, split.by = "stim")
+for (i in 1:length(data_split)) {
+  data_split[[i]] <- NormalizeData(data_split[[i]])
+  data_split[[i]] <- FindVariableFeatures(data_split[[i]], 
+                                          selection.method = "vst", 
+                                          nfeatures = 2000)
+    data_split[[i]] <- ScaleData(data_split[[i]])
+    data_split[[i]] <- RunPCA(data_split[[i]], 
+                            features = VariableFeatures(object = data_split[[i]]))
+    sweep.res <- paramSweep_v3(data_split[[i]], PCs = 1:10, sct = FALSE)
+  sweep.stats <- summarizeSweep(sweep.res, GT = FALSE)
+  bcmvn <- find.pK(sweep.stats)
+  pK <- as.numeric(as.character(bcmvn$pK[bcmvn$BCmetric == max(bcmvn$BCmetric)]))
+  nExp <- round(0.008 * ncol(data_split[[i]]))
+data_split[[i]] <- doubletFinder_v3(data_split[[i]], 
+                                      PCs = 1:10, 
+                                      pN = 0.25, 
+                                      pK = pK, 
+                                      nExp = nExp, 
+                                      reuse.pANN = FALSE)
+  col_name <- names(data_split[[i]]@meta.data)[grepl("DF.classifications", 
+                                                     names(data_split[[i]]@meta.data))]
+  data_split[[i]]$DoubletFinder <- data_split[[i]]@meta.data[[col_name]]
+}
+
+metadata_list <- lapply(data_split, function(x) x@meta.data)
+
+# 
+new_metadata <- do.call(rbind, metadata_list)
+new_metadata$CellID <- rownames(new_metadata)
+
+# 
+filtered_data$DoubletFinder <- new_metadata[colnames(filtered_data), "DoubletFinder"]
+
+# 
+doublet_stats <- table(filtered_data$DoubletFinder, filtered_data$stim)
+
+
+# 
+clean_data <- subset(filtered_data, subset = DoubletFinder == "Singlet")
+
+clean_data <- NormalizeData(clean_data)
+clean_data <- FindVariableFeatures(clean_data, 
+                                   selection.method = "vst", 
+                                   nfeatures = 2000)
+clean_data <- ScaleData(clean_data)
+clean_data <- RunPCA(clean_data, 
+                     features = VariableFeatures(object = clean_data))
+clean_data <- FindNeighbors(clean_data, dims = 1:30)
+clean_data <- FindClusters(clean_data, resolution = 0.6)
+clean_data <- RunUMAP(clean_data, dims = 1:30)
+saveRDS(clean_data, file = "FOXO6_KOvsWT_combined.rds")
+
+
+
+# ====================================================
+# annotations
+# ====================================================
+kkk <- readRDS('FOXO6_KOvsWT_combined.rds')
+kkk$group <- kkk$stim
+head(kkk)
+DimPlot(kkk, reduction = "tsne", label = TRUE,label.size = 3)
+p.marker <- FindAllMarkers(kkk, only.pos = T, min.pct = 0.25, logfc.threshold = 0.25)
+top10 <- p.marker %>% group_by(cluster) %>% top_n(n = 10, wt = avg_log2FC)
+write.csv(p.marker, "Markers.csv")
+genes_to_check <- c('Lrp2','Slc5a12','Slc22a30',
+       'Havcr1', 'Kcnip4',
+       'Mki67','Top2a',
+       'Pgm5','Slc12a1','Umod',
+        'Slc12a3','Phactr1','Scnn1b',    
+         'Atp6v1c2','Atp6v1g3',  
+          'Pdgfrb','Ptprc','Mrc1',
+           'Flt1','Emcn','Fabp4','Wt1')
+DotPlot(kkk,features=genes_to_check)
+cluster2celltype <- c("0"='6_ALH',
+                      "1"='91_Novel tubules', 
+                      "2"='2_PTS2/3', 
+                      "3"= '3_Injured PT', 
+                      "4"= '1_PTS1', 
+                      "5"='92_Fib',
+                      "6"='93_Macro', 
+                      "7"='94_Endo', 
+                      "8"='8_CNT',
+                      "9"='7_DCT',
+                      "10"='92_Fib',
+                      "11"='9_CD',
+                      "12"='5_DLH',
+                      "13"='8_CNT',
+                      "14"='4_Prolif.PT',
+                      "15"='5_DLH',
+                      "16"='96_Pod',
+                      "17"='2_PTS2/3',
+                      "18"='5_DLH',
+                      "19"='95_GEC')
+kkk[['cell_type']] = unname(cluster2celltype[kkk@meta.data$seurat_clusters])
+
+markers <- as.data.frame(genes_to_check )
+
+p1 <- VlnPlot(kkk,features = genes_to_check,group.by = "cell_type", split.by = "cell_type",stack=T,pt.size=0,flip = F,add.noise = T,cols = define_color2 )+theme(axis.text.y = element_blank(),
+        axis.ticks.y = element_blank(),
+      axis.title = element_blank(),
+        axis.text.x = element_text(colour = 'black',size = 10,angle = 90),
+        legend.position = 'right')
+ggsave(plot = p1, filename = 'vln.pdf', dpi = 300, width = 10, height = 6)
+
+saveRDS(kkk,file = 'FOXO6_KOvsWT_Annotation.rds')
+library(ggrepel)
+tsne <- as.data.frame(kkk@reductions$tsne@cell.embeddings)
+head(tsne)
+celltype <- kkk$cell_type
+table(celltype)
+tsne <- cbind(tsne,celltype)
+head(tsne)
+
+define_theme <- theme(
+  panel.background = element_blank(),
+  panel.border = element_blank(),
+  panel.grid = element_blank(), 
+  axis.title = element_text(color='black', size=18),
+  axis.ticks.length = unit(0.4, "lines"),
+  axis.ticks = element_blank(),
+  axis.line = element_blank(),
+  axis.text = element_blank(),
+  legend.title = element_blank(),
+  legend.text = element_text(size=18),
+  legend.key = element_blank(),
+  legend.key.size = unit(1, 'cm')
+) 
+define_color1 <- pals::glasbey()[1:26]
+define_color2 <- c("#A6761D","#FB8072","#1965B0","#7BAFDE","#882E72",
+                            "#B17BA6","#FF7F00","#FDB462","#E7298A","#E78AC3",
+                            "#33A02C","#B2DF8A","#55A1B1","#8DD3C7","#DC050C",
+                            "#E6AB02","#7570B3","#BEAED4","#666666","#999999",
+                            "#aa8282","#d4b7b7","#8600bf","#ba5ce3","#808000",
+                            "#aeae5c","#1e90ff","#00bfff","#56ff0d","#ffff00")[1:26]
+
+df_label <- summarise(group_by(tsne, celltype), 
+                      x_pos = mean(tSNE_1), 
+                      y_pos = mean(tSNE_2))
+
+p <- ggplot(tsne, aes(x = tSNE_1, y = tSNE_2)) +
+  geom_point(aes(color = celltype), alpha = .7) +
+  scale_color_manual(values = define_color2) +
+  geom_label(aes(x_pos, y_pos, label = celltype), 
+             data = df_label, 
+             label.r = unit(0.2, 'lines'),
+             alpha = .5, 
+             size = 5) +
+  theme_bw() +
+  define_theme +
+  guides(colour = guide_legend(override.aes = list(size = 5))) +
+  geom_segment(aes(x = min(tSNE_1) - 10, 
+                   y = min(tSNE_2) - 10,
+                   xend = min(tSNE_1) + 90, 
+                   yend = min(tSNE_2) - 10),
+               colour = "black", 
+               size = 1,
+               arrow = arrow(length = unit(0.3,"cm"))) + 
+  geom_segment(aes(x = min(tSNE_1) - 10,
+                   y = min(tSNE_2) - 10,
+                   xend = min(tSNE_1) - 10, 
+                   yend = min(tSNE_2) + 90),
+               colour = "black", 
+               size = 1,
+               arrow = arrow(length = unit(0.3,"cm")))
+ggsave(plot = p, filename = 'tsne.pdf', dpi = 300, width = 10, height = 8)
+
+# ====================================================
+# Tubular cells analysis
+# ====================================================
+tubules <- kkk[,kkk@meta.data$cell_type %in% c('6_ALH','91_Novel tubules', '2_PTS2/3', 
+                               '3_Injured PT', '8_CNT',
+                               '7_DCT',
+                               '5_DLH')]
+saveRDS(tubules,'FOXO6vsWT_tubules.rds')
+
+
+rm(list = ls())
+options(stringsAsFactors = F)
+sce <- readRDS('FOXO6vsWT_tubules.rds')
+setwd('/foxo6/')
+head(sce)
+Idents(sce)<- sce$stim
+Idents(sce) <- sce$cell_type
+groupcolor <- c("#ed0000ff","#00468bff") 
+
+#AUCELL
+cells_rankings <- AUCell_buildRankings(sce@assays$RNA@data)
+
+genesets <- read.gmt('genesets_AUcell.gmt') 
+geneSets <- lapply(unique(genesets$term), function(x){print(x);genesets$gene[genesets$term == x]})
+
+names(geneSets) <- unique(Hallmarker$term)
+cells_AUC <- AUCell_calcAUC(geneSets, cells_rankings, aucMaxRank=nrow(cells_rankings)*0.1)
+##set gene set of interest here for plotting
+geneSet <- "GOBP_CELLULAR_SENESCENCE"
+aucs <- as.numeric(getAUC(cells_AUC)[geneSet, ])
+sce$AUC_senescence  <- aucs
+geneSet <- "GOBP_EPITHELIAL_TO_MESENCHYMAL_TRANSITION"
+aucs <- as.numeric(getAUC(cells_AUC)[geneSet, ])
+sce$AUC_fibro  <- aucs
+
+geneSet <- "GOBP_REGULATION_OF_GLYCOLYTIC_PROCESS"
+aucs <- as.numeric(getAUC(cells_AUC)[geneSet, ])
+sce$AUC_Gly  <- aucs
+geneSet <- "GOBP_FATTY_ACID_BETA_OXIDATION"
+aucs <- as.numeric(getAUC(cells_AUC)[geneSet, ])
+sce$AUC_FAO  <- aucs
+
+
+
+library(gghalves)
+library(gridExtra)
+
+exprs <- data.frame(FetchData(object = sce, vars = c("cell_type",'stim',
+                                                     'AUC_fibro','AUC_senescence')) )
+
+exprs$Cell <- rownames(exprs)
+exprs.melt <- reshape2::melt(exprs, 
+                             id.vars = c("Cell","cell_type","stim"), 
+                             measure.vars = c('AUC_fibro','AUC_senescence'),
+                             variable.name = "gene", 
+                             value.name = "Expr")
+head(exprs.melt, 10)
+exprs.melt$gene <- factor(exprs.melt$gene, levels = c('AUC_fibro','AUC_senescence'))
+exprs.melt$cell_type <- factor(exprs.melt$cell_type, levels = c('1_PTS1',
+                                                  '2_PTS2/3',
+                                                  '3_Injured PT',
+                                                  '4_Prolif.PT',
+                                                  '5_DLH',
+                                                  '6_ALH',
+                                                  '7_DCT',
+                                                  '8_CNT',
+                                                  '9_CD' ,
+                                                  '91_Novel tubules'))
+exprs.melt$stim <- factor(exprs.melt$stim, levels = c('WT','FOXO6_KO'))
+p5 <- ggplot() +
+  geom_half_violin(data = exprs.melt[exprs.melt$stim == 'FOXO6_KO',],
+                   aes(x = cell_type, y = Expr, fill = stim),
+                   color = 'white',nudge =0.01,
+                   scale = 'count') + 
+  facet_grid(rows = vars(gene), scales = 'free_y')
+
+table(exprs.melt$stim)
+p51 <- p5 +
+  geom_half_violin(data = exprs.melt[exprs.melt$stim == 'WT',],
+                   aes(x = cell_type, y = Expr, fill = stim),
+                   color = 'white',
+                   scale = 'count',nudge=0.01,
+                   side = 'r')+ 
+  facet_grid(rows = vars(gene), scales = 'free_y')
+
+exprs.melt %>% 
+  ggplot(aes(x = cell_type, y = Expr, fill = stim)) +
+  stat_summary(fun.data = "mean_cl_normal")
+p52 <- p51 + 
+  theme_bw() +
+  stat_compare_means(data = exprs.melt, aes(x = cell_type, y = Expr, fill = stim),
+                     label = "p.format",method = 'wilcox.test')+
+  theme(panel.grid = element_blank()) +
+  scale_fill_manual(values = c("#00468bff","#ed0000ff")) +
+  geom_point(data = exprs.melt, aes(x = cell_type, y = Expr, fill = stim),
+             stat = 'summary', fun = mean,size = 2,
+             show.legend = FALSE,
+             position = position_dodge(width = 0.5))+
+  stat_summary(data = exprs.melt, aes(x = cell_type, y = Expr, fill = stim),
+               fun.data = "mean_cl_normal",
+               geom = 'errorbar', color = 'black',
+               width = 0.05,size = 0.5,
+               position = position_dodge(width = 0.5)) + 
+  labs(x = "", y = 'AUcell score') #y轴标题本文内容修改
+p52
+
+
+# ====================================================
+# DortheaTF analysis
+# ====================================================
+
+library(dorothea)
+
+dorothea_regulon_human <- get(data("dorothea_mm", package = "dorothea"))
+
+regulon <- dorothea_regulon_human %>% dplyr::filter(confidence %in% c("A","B","C",'D','E'))
+
+sce <- run_viper(sce, regulon,options = list(method = "scale", minsize = 4, 
+                                               eset.filter = FALSE, cores = 1, verbose = FALSE))
+
+
+
+DefaultAssay(sce) <- 'dorothea'
+expr <- sce@assays$dorothea@data
+gene_name <- c("Ppara")
+gene_expression <- expr %>% 
+  .[gene_name,] %>% 
+  #t() %>% 
+  as.data.frame()
+colnames(gene_expression) <- paste0(gene_name)
+identical(colnames(sce),row.names(gene_expression))
+sce$Ppara_TF <- gene_expression[,paste0(gene_name)]  # CXCL10, 这里需要修改为目标基因
+identical(sce@meta.data[,paste0(gene_name)],gene_expression[,paste0(gene_name)])
+meta <- sce@meta.data
+head(meta)
+Idents(sce) <- factor(Idents(sce), levels = c('WT','FOXO6_KO'))  
+  
+p3 <- DotPlot(sce, features = c('Ppara_TF','AUC_Gly','AUC_FAO') )+ scale_size(range = c(5,10))+
+  theme_bw()+
+  coord_flip()+  labs(x=NULL,y=NULL) + 
+  guides(size = guide_legend("Percent Expression") )+ #legend
+  scale_color_gradientn(colours = c('#330066','#336699','#66CC66','#FFCC33'))
+
+ggsave(plot=p3, width=5,height=5,filename='metabolismandPPARA.pdf')
+
+
+# ====================================================
+#monocle2 
+# ====================================================
+
+rm(list = ls())
+options(stringsAsFactors = F)
+setwd("D:/KIDNEY")
+library(Seurat)
+library(multtest)
+library(dplyr)
+library(patchwork)
+library(R.utils)
+library(ggplot2)
+library(harmony)
+library(stringr)
+library(tidyverse)
+library(monocle)
+
+data4mono <- readRDS("PTcells.rds")
+DimPlot(data4mono, reduction="tsne",group.by = "seurat_clusters", label = TRUE, pt.size = 1.0)
+table(data4mono$cell_type)
+table(data4mono$seurat_clusters)
+levels(data4mono)
+data <- as(as.matrix(data4mono@assays$RNA@counts), 'sparseMatrix')
+pd <- new('AnnotatedDataFrame', data = data4mono@meta.data)
+fData <- data.frame(gene_short_name = row.names(data), row.names = row.names(data))
+fd <- new('AnnotatedDataFrame', data = fData)
+cds <- newCellDataSet(data,
+                      phenoData = pd,
+                      featureData = fd,
+                      expressionFamily = negbinomial.size())
+
+cds <- estimateSizeFactors(cds)
+cds <- estimateDispersions(cds, cores=10, relative_expr = TRUE)
+
+cds <- detectGenes(cds, min_expr = 0.1)
+
+head(fData(cds))
+mycds_expressed_genes <- row.names(subset(fData(cds),
+                                          num_cells_expressed >=10))
+mycds_expressed_genes[1:5]
+mycds <- cds[mycds_expressed_genes,]
+length(row.names(data4mono))
+length(mycds_expressed_genes)
+
+
+
+#
+disp_table <- dispersionTable(mycds)
+disp.genes <- subset(disp_table, mean_expression >= 0.05 & dispersion_empirical >= 1.5 * dispersion_fit)$gene_id
+mycds <- setOrderingFilter(mycds, disp.genes)
+mycds <- reduceDimension(mycds, max_components = 2, method = 'DDRTree')
+
+
+mycds <- orderCells(mycds)
+mycds1$Pseudotime
+head(mycds)mycds$seurat_clusters
+saveRDS(mycds,'monoclesPT.rds')
+my9color <- c('#5470c6','#91cc75','#fac858','#ee6666','#73c0de','#3ba272','#fc8452','#9a60b4','#ea7ccc')
+
+groupcolor <- c("#ed0000ff","#00468bff") 
+
+cellcolor <- c("#A6761D","#FB8072","#1965B0","#7BAFDE","#882E72",
+                        "#B17BA6","#FF7F00","#FDB462","#E7298A","#E78AC3")
+                        
+
+pdf(file = "trajectorypt.pdf",width = 6,height = 6)
+plot_cell_trajectory(mycds, color_by = "State")+ scale_color_manual(values = my9color)
+plot_cell_trajectory(mycds,color_by = "cell_type")+ scale_color_manual(values = cellcolor)
+plot_cell_trajectory(mycds, color_by = "Pseudotime") 
+plot_cell_trajectory(mycds,color_by = "stim")+ scale_color_manual(values = groupcolor)
+dev.off()
+
+
+BEAM_res <- BEAM(mycds, progenitor_method = "duplicate",branch_point = 1, cores = 8)
+BEAM_res <- BEAM_res[order(BEAM_res$qval),]
+BEAM_res2 <- BEAM_res[,c("gene_short_name", "pval", "qval")]
+head(BEAM_res)
+table(BEAM_res$qval < 1e-10)
+pdf("brachheatmap.pdf",width=8,height=12)
+plot_genes_branched_heatmap(mycds[row.names(subset(BEAM_res2, qval < 1e-10)),],
+                            branch_point = 1,
+                            num_clusters = 4,
+                            cores = 2,
+                            use_gene_short_name = TRUE, show_rownames = TRUE)
+dev.off()
+
+tmp1=plot_genes_branched_heatmap(mycds[row.names(subset(BEAM_res2,qval<1e-10)),],
+                                 branch_point = 1,
+                                 num_clusters = 5, 
+                                 cores = 2,
+                                 branch_labels = c("Cell fate 1", "Cell fate 2"),
+                                 branch_colors = c("#979797",'#ee6666','#73c0de'), #pre-branch, Cell fate 1, Cell fate 2分别用什么颜色
+                                 use_gene_short_name = T,
+                                 show_rownames = F,
+                                 return_heatmap = T )
+
+pdf("branched_heatmap2.pdf",width = 5,height = 6)
+tmp1$ph_res
+dev.off()
+
+m <-tmp1$ph
+gene_group=tmp1$annotation_row
+gene_group$gene=rownames(gene_group)
+
+library(clusterProfiler)
+library(org.Mm.eg.db)
+allcluster_go=data.frame()
+for (i in unique(gene_group$Cluster)) {
+  small_gene_group=filter(gene_group,gene_group$Cluster==i)
+  df_name=bitr(small_gene_group$gene, fromType="SYMBOL", toType=c("ENTREZID"), OrgDb="org.Mm.eg.db")
+  go <- enrichGO(gene         = unique(df_name$ENTREZID),
+                 OrgDb         = org.Mm.eg.db,
+                 keyType       = 'ENTREZID',
+                 ont           = "BP",
+                 pAdjustMethod = "BH",
+                 pvalueCutoff  = 0.05,
+                 qvalueCutoff  = 1,
+                 readable      = TRUE)
+  go_res=go@result
+  if (dim(go_res)[1] != 0) {
+    go_res$cluster=i
+    allcluster_go=rbind(allcluster_go,go_res)
+  }
+}
+head(allcluster_go[,c("ID","Description","qvalue","cluster")])
+write.csv(allcluster_go,file = "monocle2_clustergo.csv")
+write.csv(gene_group,file = "monocle2group.csv")
+
+
+saveRDS(mycds,file="monocles2pt.rds")  
+
+mycds <- readRDS("monocles2pt.rds")
+topn <- top_n(BEAM_res2,n=50,desc(qval))%>% pull(gene_short_name)%>% as.character()plot_genes_branched_heatmap(mycds[topn,],
+                                                                                                               num_clusters = 4,
+                                                                                                               cores = 2,
+                                                                                                               use_gene_short_name = TRUE,
+                                                                                                               show_rownames = TRUE)
+
+
+BEAM_res <-BEAM_res[,c("gene_short_name", "pval", "qval")]
+diff_test_res <- differentialGeneTest(mycds[express_genes[1:1000],],fullModelFormulaStr = "~sm.ns(Pseudotime)")                  
+sig_gene_names <- row.names(subset(diff_test_res,qval<0.01))
+plot_pseudotime_heatmap(mycds[sig_gene_names,],num_clusters = 3,cores = 2,
+                        show_rownames = T)
+
+plot_pseudotime_heatmap(mycds[express_genes,],
+                        num_clusters = 3,
+                        cores = 1,
+                        show_rownames = T)
+
+
+matr <-as.data.frame(kkk@meta.data)
+
+
+top <- top_n(diff_test_res,n=50,desc(qval))%>%pull
+pht <- plot_pseudotime_heatmap()
+
+
+plot_genes_branched_pseudotime(mycds[s.genes,], branch_point = 4,
+                               color_by = "State",ncol = 4)
+
+
+library(ggridges)
+library(tidyverse)
+library(RColorBrewer)
+library(scales)
+plotdf = pData(mycds)
+head(plotdf)
+
+ggplot(plotdf,aes(x=Pseudotime,y=State,fill=State))+
+  geom_density_ridges(scale=1)+
+  geom_vline(xintercept = c(5,10),linetype=2)+
+  scale_y_discrete("")+theme_minimal()+
+  theme(panel.grid = element_blank())
+ggsave("rideges.pdf",width = 10,height = 7,units = "cm")
+
+ggplot(plotdf, aes(x=Pseudotime,y=State,fill = stat(x))) +
+  geom_density_ridges_gradient(scale=1) +
+  scale_fill_gradientn(name="Pseudotime",colors = colorRampPalette(rev(brewer.pal(10, "Spectral")))(99))+
+  scale_y_discrete("")+
+  theme_minimal()+
+  theme(
+    panel.grid = element_blank())
+ggsave("ridges.pdf",width = 10,height =6,units = "cm")
+
+pie <- read.csv("freqstate.csv")
+head(pie)
+df <- pie[1,]
+blank_theme <- theme_minimal()+theme(
+  axis.title.x = element_blank(),
+  axis.title.y = element_blank(),
+  axis.text.x=element_blank(),
+  panel.border = element_blank(),
+  panel.grid=element_blank(),
+  axis.ticks = element_blank(),
+  plot.title=element_text(size=5, face="bold"))
+p1 <- ggplot(pie[pie$State == "1",], aes(x="", y = rate, fill=group)) +
+  geom_bar(width = 1, stat = "identity") +coord_polar("y", start=0)+ 
+  scale_fill_manual(values=c("#00468bff","#ed0000ff"))+ blank_theme + geom_text(aes(y = rate/2 + c(0, cumsum(rate)[-length(rate)]), label = percent(rate/100)), size=2)
+p2 <- ggplot(pie[pie$State == "2",], aes(x="", y = rate, fill=group)) +
+  geom_bar(width = 1, stat = "identity") +coord_polar("y", start=0)+ 
+  scale_fill_manual(values=c("#00468bff","#ed0000ff"))+ blank_theme + geom_text(aes(y = rate/2 + c(0, cumsum(rate)[-length(rate)]), label = percent(rate/100)), size=2)
+p3 <- ggplot(pie[pie$State == "3",], aes(x="", y = rate, fill=group)) +
+  geom_bar(width = 1, stat = "identity") +coord_polar("y", start=0)+ 
+  scale_fill_manual(values=c("#00468bff","#ed0000ff"))+ blank_theme + geom_text(aes(y = rate/2 + c(0, cumsum(rate)[-length(rate)]), label = percent(rate/100)), size=2)
+p4 <- ggplot(pie[pie$State == "4",], aes(x="", y = rate, fill=group)) +
+  geom_bar(width = 1, stat = "identity") +coord_polar("y", start=0)+ 
+  scale_fill_manual(values=c("#00468bff","#ed0000ff"))+ blank_theme + geom_text(aes(y = rate/2 + c(0, cumsum(rate)[-length(rate)]), label = percent(rate/100)), size=2)
+p5 <- ggplot(pie[pie$State == "5",], aes(x="", y = rate, fill=group)) +
+  geom_bar(width = 1, stat = "identity") +coord_polar("y", start=0)+ 
+  scale_fill_manual(values=c("#00468bff","#ed0000ff"))+ blank_theme + geom_text(aes(y = rate/2 + c(0, cumsum(rate)[-length(rate)]), label = percent(rate/100)), size=2)
+library(patchwork)
+p <- p1+p2+p3+p4+p5+plot_layout(ncol = 1)
+ggsave("pies.pdf",width =6,height = 12,units = "cm")
+
+
+go <- read.csv("htgo.csv")
+
+go_1<-go[go$cluster =="2",][1:5,]
+go_2<-go[go$cluster=="4",][1:4,]
+go_3<-go[go$cluster=="3",][1:10,]
+go_4<-go[go$cluster=="1",][1:5,]
+
+
+go_enrich_df<-data.frame(ID=c(go_1$ID, go_2$ID, go_3$ID, go_4$ID),
+                         Description=c(go_1$Description, go_2$Description, go_3$Description,go_4$Description),
+                         padj=c(go_1$p.adjust, go_2$p.adjust, go_3$p.adjust,go_4$p.adjust),
+                         type=factor(c(rep("Cluster2", 5), rep("Cluster4", 4),rep("Cluster3",10),rep("Cluster1",5)),levels=c("Cluster2", "Cluster4", "Cluster3","Cluster1")))
+## numbers as data on x axis
+
+go_enrich_df$number <- factor(rev(1:nrow(go_enrich_df)))
+go_enrich_df$log <- -log10(go_enrich_df$padj)
+go_enrich_df$log <- ifelse(go_enrich_df$log >10,10,go_enrich_df$log)
+exprSet$pvalue <- ifelse(exprSet$pvalue<10^-20,10^-21,exprSet$pvalue)
+## shorten the names of GO terms
+
+shorten_names <- function(x, n_word=4, n_char=40){
+  if (length(strsplit(x, " ")[[1]]) > n_word || (nchar(x) > 40))
+  {
+    if (nchar(x) > 40) x <- substr(x, 1, 40)
+    x <- paste(paste(strsplit(x, " ")[[1]][1:min(length(strsplit(x," ")[[1]]), n_word)],
+                     collapse=" "), "...", sep="")
+    return(x)
+  } 
+  else
+  {
+    return(x)
+  }
+}
+
+labels=(sapply(
+  levels(go_enrich_df$Description)[as.numeric(go_enrich_df$Description)],
+  shorten_names))
+names(labels) = rev(1:nrow(go_enrich_df))
+
+## colors for bar // green, blue, orange
+head(go_enrich_df)
+CPCOLS <- c('#5470c6','#91cc75','#fac858','#ee6666')
+library(ggplot2)
+pdf("branchgo.pdf",width = 8,height = 6)
+ggplot(data=go_enrich_df, aes(x=number, y=log, fill=type)) +
+  geom_bar(stat="identity", width=0.8) + coord_flip() + 
+  scale_fill_manual(values = CPCOLS) + theme_classic()+
+  scale_x_discrete(labels=go_enrich_df$Description) +
+  xlab("GO term") + 
+  theme(axis.text=element_text(face = "bold", color="gray50")) +
+  labs(title = "The Enriched GO Terms")
+#coord_flip(...)
+dev.off()
+
+# ====================================================
+#cellchat
+# ====================================================
+
+rm(list = ls())
+options(stringsAsFactors = F)
+
+library(Seurat)
+library(dplyr)
+library(tibble)
+library(patchwork)
+library(ggplot2)
+library(data.table)
+library(harmony)
+library(scran)
+library(clusterProfiler)
+library(plot1cell)
+library(SeuratData)
+library(ggplot2)
+library(tidydr)
+library(clusterProfiler)
+library(pals)
+library(RColorBrewer)
+
+#################################################################################
+kkk <- readRDS('tubuandmacro.rds')
+head(kkk)
+table(kkk$subtype)
+table(kkk$newsub)
+
+
+KO <- all[,kkk@meta.data$stim %in% c("FOXO6_KO")]
+Wt <- all[,kkk@meta.data$stim %in% c("WT")]
+
+
+data_obj = KO
+data.input <- data_obj@assays[["RNA"]]@data
+meta <- data_obj@meta.data
+meta$cell_type
+cellchat <- createCellChat(object = data.input,
+                           meta = meta,
+                           group.by = "cell_type")
+cellchat <- addMeta(cellchat,meta = meta)
+cellchat <- setIdent(cellchat,ident.use = "cell_type")
+levels(cellchat@idents)
+as.numeric(table(cellchat@idents))
+rm(data_obj)
+CellChatDB <- CellChatDB.mouse 
+showDatabaseCategory(CellChatDB)
+colnames(CellChatDB$interaction)
+dplyr::glimpse(CellChatDB$interaction)
+unique(CellChatDB$interaction$annotation)
+CellChatDB.use <- subsetDB(CellChatDB,search = c("Secreted Signaling","Cell-Cell Contact")) 
+cellchat@DB <- CellChatDB.use 
+cellchat <- subsetData(cellchat)
+cellchat <- identifyOverExpressedGenes(cellchat) 
+cellchat <- identifyOverExpressedInteractions(cellchat) 
+cellchat <- projectData(cellchat,PPI.mouse)
+cellchat <- computeCommunProb(cellchat) 
+cellchat <- filterCommunication(cellchat,min.cells = 5) 
+
+cellchat <- computeCommunProbPathway(cellchat)
+cellchat <- aggregateNet(cellchat)
+cellchat <- netAnalysis_computeCentrality(cellchat, slot.name = "netP")
+saveRDS(cellchat,"koCHAT.RDS")
+table(cellchat@idents)
+data_obj = Wt
+
+data.input <- data_obj@assays[["RNA"]]@data
+meta <- data_obj@meta.data
+meta$cell_type
+cellchat <- createCellChat(object = data.input,
+                           meta = meta,
+                           group.by = "subgroup")
+cellchat <- addMeta(cellchat,meta = meta)
+cellchat <- setIdent(cellchat,ident.use = "subgroup")
+levels(cellchat@idents)
+as.numeric(table(cellchat@idents))
+rm(data_obj)
+cellchat@DB <- CellChatDB.use
+cellchat <- subsetData(cellchat)
+cellchat <- identifyOverExpressedGenes(cellchat) 
+cellchat <- identifyOverExpressedInteractions(cellchat) 
+cellchat <- projectData(cellchat,PPI.mouse)
+cellchat <- computeCommunProb(cellchat) 
+cellchat <- filterCommunication(cellchat,min.cells = 5) 
+
+cellchat <- computeCommunProbPathway(cellchat)
+cellchat <- aggregateNet(cellchat)
+cellchat <- netAnalysis_computeCentrality(cellchat, slot.name = "netP")
+saveRDS(cellchat,"WtCHAT.RDS")
+
+
+WT <- readRDS(file = "WtCHAT.RDS")
+ko <- readRDS(file = "koCHAT.RDS")
+object.list <- list(WT = WT, KO = ko)
+cellchat <- mergeCellChat(object.list, add.names = names(object.list))
+
+
+pdf(file = "Cellchat.pdf",width = 12,height = 6)
+gg1 <- compareInteractions(cellchat, show.legend = F, group = c(1,2))
+gg2 <- compareInteractions(cellchat, show.legend = F, group = c(1,2), measure = "weight")
+gg1 + gg2
+par(mfrow = c(1,2), xpd=TRUE)
+netVisual_diffInteraction(cellchat, weight.scale = T,measure = "count.merged")
+netVisual_diffInteraction(cellchat, weight.scale = T, measure = "weight")
+gg1 <- netVisual_heatmap(cellchat)
+#> Do heatmap based on a merged object
+gg2 <- netVisual_heatmap(cellchat, measure = "weight")
+#> Do heatmap based on a merged object
+gg1 + gg2
+weight.max <- getMaxWeight(object.list, attribute = c("idents","count"))
+par(mfrow = c(1,2), xpd=TRUE)
+for (i in 1:length(object.list)) {
+  netVisual_circle(object.list[[i]]@net$count, weight.scale = T, label.edge= F, edge.weight.max = weight.max[2], edge.width.max = 12, title.name = paste0("Number of interactions - ", names(object.list)[i]))
+}
+
+num.link <- sapply(object.list, function(x) {rowSums(x@net$count) + colSums(x@net$count)-diag(x@net$count)})
+weight.MinMax <- c(min(num.link), max(num.link)) # control the dot size in the different datasets
+gg <- list()
+for (i in 1:length(object.list)) {
+  gg[[i]] <- netAnalysis_signalingRole_scatter(object.list[[i]], title = names(object.list)[i], weight.MinMax = weight.MinMax)
+}
+#> Signaling role analysis on the aggregated cell-cell communication network from all signaling pathways
+#> Signaling role analysis on the aggregated cell-cell communication network from all signaling pathways
+patchwork::wrap_plots(plots = gg)
+table(object.list$WT@idents)
+gg1 <- netAnalysis_signalingChanges_scatter(cellchat, idents.use = "93_Macro_93_Macro")
+#> Visualizing differential outgoing and incoming signaling changes from NL to LS
+#> The following `from` values were not present in `x`: 0
+#> The following `from` values were not present in `x`: 0, -1
+gg2 <- netAnalysis_signalingChanges_scatter(cellchat, idents.use = "3_Injured PT_Sene")
+#> Visualizing differential outgoing and incoming signaling changes from NL to LS
+#> The following `from` values were not present in `x`: 0, 2
+#> The following `from` values were not present in `x`: 0, -1
+patchwork::wrap_plots(plots = list(gg1,gg2))
+
+gg1 <- rankNet(cellchat, mode = "comparison", stacked = T, do.stat = TRUE)
+gg2 <- rankNet(cellchat, mode = "comparison", stacked = F, do.stat = TRUE)
+gg1 + gg2
+
+library(ComplexHeatmap)
+
+i = 1
+# combining all the identified signaling pathways from different datasets 
+pathway.union <- union(object.list[[i]]@netP$pathways, object.list[[i+1]]@netP$pathways)
+ht1 = netAnalysis_signalingRole_heatmap(object.list[[1]], pattern = "outgoing", signaling = c("CSF","APP","NRG","CD45","FGF"), title = names(object.list)[1], width = 5, height = 5,color.heatmap = "OrRd")
+ht2 = netAnalysis_signalingRole_heatmap(object.list[[2]], pattern = "outgoing", signaling = c("CSF","APP","NRG","CD45","FGF"), title = names(object.list)[2], width = 5, height = 5,color.heatmap = "OrRd")
+draw(ht1 + ht2, ht_gap = unit(0.5, "cm"))
+ht1 = netAnalysis_signalingRole_heatmap(object.list[[1]], pattern = "incoming", signaling = c("CSF","APP","NRG","CD45","FGF"), title = names(object.list)[1], width = 5, height = 5, color.heatmap = "GnBu")
+ht2 = netAnalysis_signalingRole_heatmap(object.list[[2]], pattern = "incoming", signaling = c("CSF","APP","NRG","CD45","FGF"), title = names(object.list)[2], width = 5, height = 5, color.heatmap = "GnBu")
+draw(ht1 + ht2, ht_gap = unit(0.5, "cm"))
+
+
+cellchat@idents$joint
+netVisual_bubble(cellchat, sources.use = c(1:10), targets.use = 11, signaling = c("CSF","CD45") , remove.isolate = TRUE,
+                 comparison = c(1, 2), angle.x = 45)
+
+
+
+# Chord diagram
+pathways.show <- c("APP") 
+for (i in 1:length(object.list)) {
+  netVisual_aggregate(object.list[[i]], signaling = pathways.show, sources.use =c(1:10),
+                      layout = "circle", signaling.name = paste(pathways.show, names(object.list)[i]))
+}
+for (i in 1:length(object.list)) {
+  netVisual_aggregate(object.list[[i]], signaling = pathways.show, sources.use = c(1:10),
+                      layout = "chord", signaling.name = paste(pathways.show, names(object.list)[i]))
+}
+
+# Compute the network centrality scores
+cellchat <- netAnalysis_computeCentrality(object.list[[1]], slot.name = "netP") # the slot 'netP' means the inferred intercellular communication network of signaling pathways
+# Visualize the computed centrality scores using heatmap, allowing ready identification of major signaling roles of cell groups
+netAnalysis_signalingRole_network(cellchat, signaling = pathways.show, width = 8, height = 2.5, font.size = 10)
+
+自定义signaling输入展示
+pairLR.use <- extractEnrichedLR(cellchat, signaling = c("CSF"))
+netVisual_bubble(cellchat, sources.use = c(1:10), 
+               targets.use = 11, 
+                pairLR.use = pairLR.use, 
+                remove.isolate = TRUE)
+dev.off()
+
+saveRDS(object.list,file = "cellchat_Macrophage.RDS")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
